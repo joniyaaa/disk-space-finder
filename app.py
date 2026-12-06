@@ -2,9 +2,11 @@
 import heapq
 import os
 import queue
+import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import tkinter as tk
 from pathlib import Path
@@ -71,8 +73,11 @@ class DiskSpaceFinder:
         root.geometry("850x510")
         root.minsize(550, 350)
 
-        panel = ttk.Frame(root, padding=18)
-        panel.pack(fill="both", expand=True)
+        self.tabs = ttk.Notebook(root)
+        self.tabs.pack(fill="both", expand=True)
+        panel = ttk.Frame(self.tabs, padding=18)
+        self.scanner_panel = panel
+        self.tabs.add(panel, text="File scanner")
         panel.columnconfigure(0, weight=1)
         panel.rowconfigure(3, weight=1)
         ttk.Label(panel, text="Disk Space Finder", font=("TkDefaultFont", 20, "bold")).grid(
@@ -109,23 +114,80 @@ class DiskSpaceFinder:
         self.open.pack(side="left")
         self.table.bind("<<TreeviewSelect>>", self.update_actions)
 
+        optimize = ttk.Frame(self.tabs, padding=18)
+        self.tabs.add(optimize, text="Optimize")
+        ttk.Label(optimize, text="Drive storage", font=("TkDefaultFont", 20, "bold")).pack(anchor="w")
+        self.disk_status = tk.StringVar()
+        ttk.Label(optimize, textvariable=self.disk_status).pack(anchor="w", pady=(8, 4))
+        self.disk_meter = ttk.Progressbar(optimize, maximum=100)
+        self.disk_meter.pack(fill="x", pady=(0, 8))
+        ttk.Button(optimize, text="Refresh storage", command=self.refresh_storage).pack(anchor="w")
+        ttk.Separator(optimize).pack(fill="x", pady=16)
+        ttk.Label(optimize, text="Find large files to review").pack(anchor="w", pady=(0, 6))
+        self.quick_scan_buttons = []
+        for label, path in (
+            ("Scan Downloads", downloads),
+            ("Scan temporary files", Path(tempfile.gettempdir())),
+        ):
+            button = ttk.Button(optimize, text=label, command=lambda path=path: self.quick_scan(path))
+            button.pack(anchor="w", pady=3)
+            self.quick_scan_buttons.append(button)
+        if sys.platform == "win32":
+            ttk.Button(optimize, text="Open Windows Storage settings", command=self.open_storage_settings).pack(
+                anchor="w", pady=(12, 0)
+            )
+        self.tabs.bind("<<NotebookTabChanged>>", self.on_tab_changed)
+
+    def on_tab_changed(self, _event):
+        if self.tabs.index("current") == 1:
+            self.refresh_storage()
+
+    def refresh_storage(self):
+        try:
+            folder = self.selected_folder()
+            usage = shutil.disk_usage(folder)
+        except (OSError, RuntimeError, ValueError):
+            self.disk_status.set("Choose an existing folder in File scanner to see drive storage.")
+            self.disk_meter["value"] = 0
+            return
+        percent = 100 * usage.used / usage.total if usage.total else 0
+        self.disk_meter["value"] = percent
+        self.disk_status.set(
+            f"{folder.anchor}   {format_size(usage.free)} free of {format_size(usage.total)} "
+            f"· {percent:.0f}% used"
+        )
+
+    def quick_scan(self, path):
+        self.folder.set(str(path))
+        self.tabs.select(self.scanner_panel)
+        self.start_scan()
+
+    def open_storage_settings(self):
+        try:
+            os.startfile("ms-settings:storagesense")
+        except OSError as error:
+            messagebox.showerror("Couldn't open Storage settings", str(error))
+
     def choose_folder(self):
         current = Path(self.folder.get()).expanduser()
         folder = filedialog.askdirectory(initialdir=str(current if current.is_dir() else Path.home()))
         if folder:
             self.folder.set(folder)
 
-    def start_scan(self):
+    def selected_folder(self):
         raw = self.folder.get().strip()
+        folder = Path(raw).expanduser().absolute()
+        if not raw or not folder.is_dir():
+            raise ValueError("Choose an existing folder.")
+        return folder
+
+    def start_scan(self):
         try:
-            folder = Path(raw).expanduser().absolute()
-            valid = bool(raw) and folder.is_dir()
+            folder = self.selected_folder()
         except (OSError, RuntimeError, ValueError):
-            valid = False
-        if not valid:
             messagebox.showerror("Invalid folder", "Choose an existing folder.")
             return
-        for widget in (self.scan, self.browse, self.folder_input):
+        for widget in (self.scan, self.browse, self.folder_input, *self.quick_scan_buttons):
             widget.state(["disabled"])
         self.table.delete(*self.table.get_children())
         self.paths.clear()
@@ -146,7 +208,7 @@ class DiskSpaceFinder:
         except queue.Empty:
             self.root.after(80, self.show_results)
             return
-        for widget in (self.scan, self.browse, self.folder_input):
+        for widget in (self.scan, self.browse, self.folder_input, *self.quick_scan_buttons):
             widget.state(["!disabled"])
         if isinstance(result, Exception):
             self.status.set(f"Scan failed: {result}")
